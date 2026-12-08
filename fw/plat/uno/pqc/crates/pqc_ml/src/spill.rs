@@ -48,6 +48,34 @@ static mut BASE: *mut i32 = core::ptr::null_mut();
 /// to [`KEY_SLOTS`].
 static mut KEY_CAP: usize = 0;
 
+/// Highest spill-region byte offset handed out since the last
+/// [`peak_and_reset`]. Instrumentation only.
+#[cfg(feature = "metrics")]
+static mut PEAK: u32 = 0;
+
+#[cfg(feature = "metrics")]
+#[inline(always)]
+fn note(end_words: usize) {
+    let end = (end_words * 4) as u32;
+    // SAFETY: single-threaded core; only touched from the request path.
+    unsafe {
+        if end > PEAK {
+            PEAK = end;
+        }
+    }
+}
+
+/// Bytes of the spill region used since the previous call, then reset.
+#[cfg(feature = "metrics")]
+pub fn peak_and_reset() -> u32 {
+    // SAFETY: as `note`.
+    unsafe {
+        let p = PEAK;
+        PEAK = 0;
+        p
+    }
+}
+
 /// Hand the signer a region to spill into.
 ///
 /// A region smaller than the matrix region is refused outright rather than
@@ -78,6 +106,8 @@ pub(crate) fn matrix_slot(i: usize) -> Option<*mut i32> {
         if BASE.is_null() || i >= MATRIX_SLOTS {
             None
         } else {
+            #[cfg(feature = "metrics")]
+            note((i + 1) * MATRIX_WORDS);
             Some(BASE.add(i * MATRIX_WORDS))
         }
     }
@@ -95,6 +125,8 @@ pub(crate) fn key_slot(j: usize) -> Option<*mut i32> {
         if BASE.is_null() || j >= KEY_CAP {
             None
         } else {
+            #[cfg(feature = "metrics")]
+            note(MATRIX_REGION_WORDS + (j + 1) * KEY_WORDS);
             Some(BASE.add(MATRIX_REGION_WORDS + j * KEY_WORDS))
         }
     }

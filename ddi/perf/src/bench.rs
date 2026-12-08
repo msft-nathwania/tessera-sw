@@ -3,9 +3,13 @@
 
 //! Multi-threaded load generation and latency statistics.
 
+use std::io::Write;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use rand::RngExt;
 
@@ -175,6 +179,44 @@ impl Record {
     }
 }
 
+/// One traced request; see `--trace`.
+struct TraceRow {
+    /// Wall clock at submission, nanoseconds since the Unix epoch.
+    utc_ns: u128,
+    tid: usize,
+    op: usize,
+    /// 0 warm-up, 1 measured, 2 cool-down.
+    phase: u8,
+    ok: bool,
+    tag: u32,
+    ns: u64,
+}
+
+const TRACE_HEADER: &str = "utc_ns\tthread\top\tphase\tstatus\ttag\tlatency_ns";
+
+/// Write `rows`, ordered by submission time, to `path`.
+fn write_trace(path: &Path, names: &[String], mut rows: Vec<TraceRow>) -> Result<(), String> {
+    rows.sort_unstable_by_key(|r| r.utc_ns);
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(err)?);
+    writeln!(out, "{TRACE_HEADER}").map_err(err)?;
+    for r in rows {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{:08x}\t{}",
+            r.utc_ns,
+            r.tid,
+            names[r.op],
+            ["warmup", "measure", "cooldown"][usize::from(r.phase)],
+            if r.ok { "ok" } else { "err" },
+            r.tag,
+            r.ns
+        )
+        .map_err(err)?;
+    }
+    out.flush().map_err(err)
+}
+
 #[derive(Clone, Copy)]
 enum StartupOutcome {
     Start(Instant),
@@ -205,12 +247,18 @@ pub(crate) fn run(
         );
     }
 
-    let per_thread: Vec<Result<Vec<Record>, String>> = thread::scope(|s| {
+    let tracing = args.trace.is_some();
+    let traced: Vec<bool> = kinds
+        .iter()
+        .map(|k| tracing && (k.mldsa().is_some() || k.mlkem().is_some()))
+        .collect();
+    type ThreadOut = (Vec<Record>, Vec<TraceRow>);
+    let per_thread: Vec<Result<ThreadOut, String>> = thread::scope(|s| {
         let mut handles = Vec::with_capacity(threads);
         let mut start_senders = Vec::with_capacity(threads);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         for tid in 0..threads {
-            let (kinds, cumulative) = (&kinds, &cumulative);
+            let (kinds, cumulative, traced) = (&kinds, &cumulative, &traced);
             let ready_tx = ready_tx.clone();
             let (start_tx, start_rx) = std::sync::mpsc::channel();
             let handle = thread::Builder::new().spawn_scoped(s, move || {
@@ -234,12 +282,31 @@ pub(crate) fn run(
                 let stop = measure_to + stabilize;
 
                 let mut records: Vec<Record> = kinds.iter().map(|_| Record::default()).collect();
+                let mut trace = Vec::new();
                 let mut rng = rand::rng();
                 while Instant::now() < stop {
                     let pick = rng.random_range(0..total_weight);
                     let i = cumulative.partition_point(|&c| c <= pick);
+                    let sent = traced[i].then(SystemTime::now);
                     let (dt, result) = worker.exec(kinds[i], args.verify_all);
                     let done = Instant::now();
+                    if let Some(sent) = sent {
+                        trace.push(TraceRow {
+                            utc_ns: sent.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()),
+                            tid,
+                            op: i,
+                            phase: if done < measure_from {
+                                0
+                            } else if done < measure_to {
+                                1
+                            } else {
+                                2
+                            },
+                            ok: result.is_ok(),
+                            tag: worker.last_tag(),
+                            ns: dt.as_nanos() as u64,
+                        });
+                    }
                     let rec = &mut records[i];
                     if let Err(e) = result {
                         rec.errors += 1;
@@ -248,7 +315,7 @@ pub(crate) fn run(
                         rec.observe(dt.as_nanos() as u64, args.max_samples, &mut rng);
                     }
                 }
-                Ok(records)
+                Ok((records, trace))
             });
             match handle {
                 Ok(handle) => {
@@ -306,10 +373,16 @@ pub(crate) fn run(
     })?;
 
     let mut merged: Vec<Record> = kinds.iter().map(|_| Record::default()).collect();
-    for records in per_thread {
-        for (m, r) in merged.iter_mut().zip(records?) {
+    let mut trace = Vec::new();
+    for out in per_thread {
+        let (records, rows) = out?;
+        for (m, r) in merged.iter_mut().zip(records) {
             m.merge(r);
         }
+        trace.extend(rows);
+    }
+    if let Some(path) = &args.trace {
+        write_trace(path, &names, trace)?;
     }
 
     let ops = kinds
@@ -377,9 +450,41 @@ fn progress(stabilize: Duration, window: Duration) {
 #[cfg(test)]
 mod tests {
     use super::cumulative_weights;
+    use super::write_trace;
     use super::Record;
     use super::Summary;
+    use super::TraceRow;
     use crate::ops::OpKind;
+
+    #[test]
+    fn trace_rows_are_written_in_submission_order() {
+        let row = |utc_ns, tid, phase, ok, tag| TraceRow {
+            utc_ns,
+            tid,
+            op: tid,
+            phase,
+            ok,
+            tag,
+            ns: 7,
+        };
+        let path =
+            std::env::temp_dir().join(format!("tsra-ddi-perf-trace-{}.tsv", std::process::id()));
+        let names = ["sign".to_string(), "verify".to_string()];
+        write_trace(
+            &path,
+            &names,
+            vec![row(20, 1, 2, false, 0), row(10, 0, 1, true, 0xAB)],
+        )
+        .expect("write trace");
+        let text = std::fs::read_to_string(&path).expect("read trace");
+        std::fs::remove_file(&path).expect("remove trace");
+        assert_eq!(
+            text,
+            "utc_ns\tthread\top\tphase\tstatus\ttag\tlatency_ns\n\
+             10\t0\tsign\tmeasure\tok\t000000ab\t7\n\
+             20\t1\tverify\tcooldown\terr\t00000000\t7\n"
+        );
+    }
 
     #[test]
     fn summary_of_known_latencies() {

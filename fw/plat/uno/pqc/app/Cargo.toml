@@ -17,3 +17,8 @@ cortex-m-rt = { features = ["device"], workspace = true }
 pqc_ml = { workspace = true }
 zerocopy = { workspace = true }
 zeroize = { workspace = true }
+
+[features]
+default = []
+# Per-op cycle/stack/spill profiling block in PSRAM (see profile.rs).
+metrics = ["pqc_ml/metrics"]

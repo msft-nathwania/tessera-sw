@@ -414,6 +414,20 @@ pub(crate) struct Worker<'e> {
     /// The ML-KEM key pair the last keygen response returned, once checked,
     /// for [`Self::prove_mlkem_keygen`] to decapsulate with.
     last_mlkem_keygen: Option<(Vec<u8>, MlKemPublicKey)>,
+    /// Content tag of the last request; see [`content_tag`].
+    last_tag: u32,
+}
+
+/// Bytes of an operation's output covered by [`content_tag`].
+pub(crate) const TAG_LEN: usize = 64;
+
+/// FNV-1a-32 over the first [`TAG_LEN`] bytes of `out`: the same tag the FP
+/// cores record per operation, so host requests and on-device records can
+/// be joined without a request id crossing the DDI.
+pub(crate) fn content_tag(out: &[u8]) -> u32 {
+    out.iter().take(TAG_LEN).fold(0x811C_9DC5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// Time one device call.
@@ -475,6 +489,7 @@ impl<'e> Worker<'e> {
             last_shared: (0, 0),
             last_mldsa_keygen: None,
             last_mlkem_keygen: None,
+            last_tag: 0,
         })
     }
 
@@ -502,7 +517,14 @@ impl<'e> Worker<'e> {
 
     /// Issue one `op` request. Returns the device call's duration and,
     /// with `verify`, the host check's verdict.
+    /// Content tag of the last [`Self::exec`]: the public key, signature or
+    /// (verify) submitted signature of a successful ML-DSA request, else 0.
+    pub(crate) fn last_tag(&self) -> u32 {
+        self.last_tag
+    }
+
     pub(crate) fn exec(&mut self, op: OpKind, verify: bool) -> (Duration, Result<(), String>) {
+        self.last_tag = 0;
         match op {
             OpKind::MborGetApiRev => self.mbor_api_rev(verify),
             OpKind::TborGetApiRev => self.tbor_api_rev(verify),
@@ -705,7 +727,9 @@ impl<'e> Worker<'e> {
         let req = pqc::mldsa_keygen_req(env.session_id, p);
         let (dt, resp) = timed(|| env.session_ctx().tbor(&req));
         let mut checked_key = None;
+        let mut tag = 0;
         let result = resp.and_then(|r| {
+            tag = content_tag(&r.pub_key);
             if verify {
                 let public = pqc::check_mldsa_key(p, &r.pub_key, &r.masked_key)?;
                 checked_key = Some((r.masked_key, public));
@@ -715,6 +739,7 @@ impl<'e> Worker<'e> {
             }
         });
         self.last_mldsa_keygen = checked_key;
+        self.last_tag = tag;
         (dt, result)
     }
 
@@ -731,13 +756,16 @@ impl<'e> Worker<'e> {
             hedge: MLDSA_HEDGE_PREFERRED,
         };
         let (dt, resp) = timed(|| env.session_ctx().tbor(&req));
+        let mut tag = 0;
         let result = resp.and_then(|r| {
+            tag = content_tag(&r.signature);
             if verify {
                 pqc::check_mldsa_sig(p, &key.public, &req.mu, &r.signature)
             } else {
                 Ok(())
             }
         });
+        self.last_tag = tag;
         (dt, result)
     }
 
@@ -763,6 +791,9 @@ impl<'e> Worker<'e> {
             }
             Err(e) => Err(format!("{e:?}")),
         });
+        if result.is_ok() {
+            self.last_tag = content_tag(&req.signature);
+        }
         (dt, result)
     }
 
@@ -938,8 +969,27 @@ fn host_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], pt: &[u8]) -> Result<Vec<u8>,
 
 #[cfg(test)]
 mod tests {
+    use super::content_tag;
     use super::OpKind;
     use super::OpWeight;
+    use super::TAG_LEN;
+
+    #[test]
+    fn content_tag_is_fnv1a32() {
+        assert_eq!(content_tag(b""), 0x811C_9DC5);
+        assert_eq!(content_tag(b"a"), 0xE40C_292C);
+        assert_eq!(content_tag(b"foobar"), 0xBF9C_F968);
+    }
+
+    #[test]
+    fn content_tag_covers_only_the_first_tag_len_bytes() {
+        let out: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(content_tag(&out), content_tag(&out[..TAG_LEN]));
+        assert_ne!(
+            content_tag(&out[..TAG_LEN]),
+            content_tag(&out[..TAG_LEN - 1])
+        );
+    }
 
     #[test]
     fn op_weight_parses_name_and_optional_weight() {

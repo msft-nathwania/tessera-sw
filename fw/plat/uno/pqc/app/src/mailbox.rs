@@ -593,6 +593,8 @@ pub fn take_request(core_id: u8) -> Option<(u8, Request)> {
 /// sequence number alongside a half-written payload.
 ///
 pub fn respond(lane: u8, req: &Request, status: u32, out_len: u32) {
+    #[cfg(feature = "metrics")]
+    crate::profile::end(lane, req, status, out_len);
     let mb = mailbox(lane);
 
     // SAFETY: as above.

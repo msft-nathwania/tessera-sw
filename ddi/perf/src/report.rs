@@ -327,6 +327,7 @@ mod tests {
             verify_all: false,
             max_samples: 1,
             tsv: None,
+            trace: None,
             label: String::new(),
             quiet: true,
         };

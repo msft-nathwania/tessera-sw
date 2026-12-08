@@ -31,6 +31,8 @@ mod crash;
 mod ipc;
 mod mailbox;
 mod mem;
+#[cfg(feature = "metrics")]
+mod profile;
 mod shared_status;
 
 use core::ptr::addr_of;
@@ -250,9 +252,30 @@ fn SysTick() {
 /// Runs real ML-DSA key generation from the seed the HSM supplied, writing
 /// the public key straight into this core's operand slot.
 ///
+#[cfg(not(feature = "metrics"))]
 fn service(lane: u8, req: &mailbox::Request) {
+    service_inner(lane, req);
+}
+
+/// [`service_inner`] bracketed by the per-request metrics (see `profile`).
+/// The stack high-water mark is taken before the SHAKE scrub, which would
+/// otherwise count as stack use, and the stack is repainted afterwards.
+#[cfg(feature = "metrics")]
+fn service(lane: u8, req: &mailbox::Request) {
+    profile::begin();
+    service_inner(lane, req);
+    profile::finish(pqc_ml::spill::peak_and_reset());
+    if matches!(req.op, mailbox::OP_SHAKE128 | mailbox::OP_SHAKE256) {
+        scrub_shake_stack();
+    }
+    profile::paint_stack();
+}
+
+#[inline(always)]
+fn service_inner(lane: u8, req: &mailbox::Request) {
     if matches!(req.op, mailbox::OP_SHAKE128 | mailbox::OP_SHAKE256) {
         service_shake(lane, req);
+        #[cfg(not(feature = "metrics"))]
         scrub_shake_stack();
         return;
     }
@@ -1009,6 +1032,11 @@ fn main() -> ! {
     }
 
     mailbox::cyc_init();
+    #[cfg(feature = "metrics")]
+    {
+        let _ = pqc_ml::spill::peak_and_reset();
+        profile::init(id, mailbox::LANE2_OFFSET as u32, 0);
+    }
 
     // SAFETY: SysTick is used nowhere else in this image.
     let mut syst = unsafe { cortex_m::Peripherals::steal() }.SYST;

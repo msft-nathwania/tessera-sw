@@ -15,6 +15,8 @@ cc = "1"
 default = []
 # Use assembly implementations (for ARM targets)
 asm = []
+# Spill-region high-water counter for on-core profiling.
+metrics = []
 
 [lib]
 name = "pqc_ml"

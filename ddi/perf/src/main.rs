@@ -101,6 +101,11 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub(crate) tsv: Option<PathBuf>,
 
+    /// Write one row per PQC request (all phases) to this TSV file, with a
+    /// content tag for joining against on-device per-operation records.
+    #[arg(long)]
+    pub(crate) trace: Option<PathBuf>,
+
     /// Label stored with each result row, e.g. the firmware version.
     #[arg(long, default_value = "")]
     pub(crate) label: String,
@@ -313,6 +318,7 @@ mod tests {
             verify_all: false,
             max_samples: 1,
             tsv: None,
+            trace: None,
             label: String::new(),
             quiet: true,
         }
